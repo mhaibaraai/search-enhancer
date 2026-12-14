@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Search Enhancer - 搜索引擎增强（无缝翻页/去广告/重定向/屏蔽）
 // @namespace    https://github.com/mhaibaraai/search-enhancer
-// @version      1.1.0
+// @version      1.2.0
 // @description  为 Google、Bing、百度、DuckDuckGo、搜狗、360 搜索提供无缝翻页、去广告、跳转链接直达真实地址与域名屏蔽
 // @author       mhaibaraai
 // @license      MIT
@@ -63,7 +63,7 @@
 
   const hostOf = (url) => {
     try {
-      return new URL(url).hostname.toLowerCase()
+      return new URL(url).hostname.toLowerCase().replace(/\.$/, '')
     } catch {
       return null
     }
@@ -255,6 +255,16 @@
   }
 
   const settings = loadSettings()
+  const blockedHosts = new Set(settings.blockList.map(d => d.trim().toLowerCase()).filter(Boolean))
+  const matchesHost = (host) => {
+    while (host) {
+      if (blockedHosts.has(host)) return true
+      const dot = host.indexOf('.')
+      if (dot < 0) break
+      host = host.slice(dot + 1)
+    }
+    return false
+  }
   const disabledKey = DISABLED_PREFIX + location.hostname
   const enabled = !GM_getValue(disabledKey, false)
 
@@ -347,13 +357,16 @@
 
   const style = document.createElement('style')
   style.textContent = STYLE
+  // 静态选择器交给浏览器处理，动态广告不再依赖定时扫描。
+  const cssAds = settings.removeAds && typeof site.ads === 'string' && site.id !== 'google'
+  if (cssAds) style.textContent += site.ads + '{display:none!important}'
   document.head.appendChild(style)
 
   // 隐藏而非删除，避免破坏站点前端框架对节点的引用
   const hide = (el) => el.style.setProperty('display', 'none', 'important')
 
   const removeAds = (root) => {
-    if (!settings.removeAds || !site.ads) return
+    if (cssAds || !settings.removeAds || !site.ads) return
     const ads = typeof site.ads === 'function' ? site.ads(root) : root.querySelectorAll(site.ads)
     ads.forEach(hide)
   }
@@ -381,20 +394,24 @@
   const isBlocked = (item) => {
     if (!settings.blockDomains || !settings.blockList.length) return false
     const host = hostOf(hostUrl(item))
-    return !!host && settings.blockList.some((d) => host === d || host.endsWith(`.${d}`))
+    return matchesHost(host)
   }
 
   const applyRedirect = (item) => {
     if (!settings.redirect || !site.realUrl) return
     const title = titleOf(item)
+    const original = title && { href: title.href }
     item.querySelectorAll('a[href]').forEach((link) => {
-      const real = realUrlOf(link, item, title)
+      const real = realUrlOf(link, item, original)
       if (real) link.setAttribute('href', real)
     })
   }
 
   // 统一处理单条结果，返回是否保留
   const processItem = (item) => {
+    if (site.id === 'google' && (!titleOf(item) || item.querySelector(
+      'textarea,[contenteditable="true"],[role="textbox"],[aria-live],.se-line'
+    ))) return true
     item.setAttribute(PROCESSED_ATTR, '')
     if (isBlocked(item)) return false
     applyRedirect(item)
@@ -453,35 +470,51 @@
 
   const nearBottom = (el) => el.getBoundingClientRect().top < window.innerHeight + PRELOAD_DISTANCE
 
-  const currentQuery = () => new URL(location.href).searchParams.get(site.query)
+  const googleAI = () =>
+    site.id === 'google' && new URL(location.href).searchParams.get('udm') === '50'
+
 
   // 原生「更多结果」按钮模式（DuckDuckGo），新结果由站点脚本渲染，监听后处理
   const startClickMode = () => {
-    let scheduled = false
-    const observer = new MutationObserver(() => {
-      if (scheduled) return
-      scheduled = true
-      requestAnimationFrame(() => {
-        scheduled = false
-        removeAds(document)
+    let frame = 0
+    let lastResult
+    let clicks = 0
+    let retryAt = 0
+    const key = pageKey()
+    const more = () => {
+      if (key !== pageKey() || clicks >= MAX_PAGES - 1 || document.hidden) return
+      const button = document.querySelector(site.button)
+      if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true' ||
+          !button.getClientRects().length || !nearBottom(button)) return
+      const results = document.querySelectorAll(site.items)
+      const tail = results[results.length - 1]
+      if (!tail || (lastResult === tail && Date.now() < retryAt)) return
+      lastResult = tail
+      retryAt = Date.now() + 10000
+      clicks++
+      button.click()
+    }
+    const [check, unbind] = settings.autopager ? bindScroll(more, 300) : [() => {}, () => {}]
+    const observer = new MutationObserver(records => {
+      if (frame || !records.some(r => [...r.addedNodes].some(n =>
+        n.nodeType === 1 && (n.matches(site.items + ',' + site.button) ||
+          n.querySelector(site.items + ',' + site.button) || n.closest(site.items))
+      ))) return
+      frame = requestAnimationFrame(() => {
+        frame = 0
+        if (key !== pageKey()) return
         processExisting()
+        check()
       })
     })
     observer.observe(document.body, { childList: true, subtree: true })
-    removeAds(document)
     processExisting()
-
-    if (!settings.autopager) return { alive: () => true, stop: () => observer.disconnect() }
-
-    const [check, unbind] = bindScroll(() => {
-      const button = document.querySelector(site.button)
-      if (button && !button.disabled && nearBottom(button)) button.click()
-    }, 300)
     check()
     return {
       alive: () => true,
       stop: () => {
         observer.disconnect()
+        cancelAnimationFrame(frame)
         unbind()
       },
     }
@@ -491,7 +524,12 @@
     const link = site.next(doc)
     const href = link && link.getAttribute('href')
     if (href) {
-      const absolute = new URL(href, baseUrl).href
+      let next
+      try { next = new URL(href, baseUrl) } catch { return null }
+      if (next.origin !== location.origin || next.username || next.password ||
+          next.pathname !== location.pathname || href.trim().startsWith('#')) return null
+      next.hash = ''
+      const absolute = next.href
       return site.clean ? site.clean(absolute) : absolute
     }
     const hasResults = doc.querySelectorAll(site.items).length > 0
@@ -516,19 +554,28 @@
   }
 
   // 导入下一页结果：去重、屏蔽、重定向，返回 { nodes, blockedCount }
-  const importItems = (items, seen) =>
-    items.reduce(
-      (acc, item) => {
-        const node = document.importNode(item, true)
-        node.querySelectorAll('script').forEach((script) => script.remove())
-        const key = resultKey(node)
-        if (key && seen.has(key)) return acc
-        if (key) seen.add(key)
-        if (!processItem(node)) return { ...acc, blockedCount: acc.blockedCount + 1 }
-        return { ...acc, nodes: [...acc.nodes, node] }
-      },
-      { nodes: [], blockedCount: 0 },
-    )
+  const importItems = (items, seen) => {
+    const nodes = []
+    let blockedCount = 0
+    for (const item of items) {
+      if (site.id === 'google' && !titleOf(item)) continue
+      const node = document.importNode(item, true)
+      node.querySelectorAll('script,iframe,object,embed,base,meta,link,style').forEach(el => el.remove())
+      for (const el of [node, ...node.querySelectorAll('*')]) {
+        for (const attr of [...el.attributes]) {
+          if (/^on/i.test(attr.name) || /^(href|xlink:href|src|action|formaction)$/i.test(attr.name) &&
+              /^(javascript|vbscript|data:text\/html):/i.test(attr.value.replace(/[\x00- ]/g, '')))
+            el.removeAttribute(attr.name)
+        }
+      }
+      const key = resultKey(node)
+      if (key && seen.has(key)) continue
+      if (key) seen.add(key)
+      if (processItem(node)) nodes.push(node)
+      else blockedCount++
+    }
+    return { nodes, blockedCount }
+  }
 
   // 抓取下一页 HTML 并拼接到结果容器
   const startFetchMode = () => {
@@ -559,14 +606,24 @@
       done: false,
       emptyStreak: 0,
     }
-    let dividers = []
-    let inserted = []
+    const key = pageKey()
+    const controller = new AbortController()
+    let ownedUrl = firstUrl
+    const dividers = []
+    const inserted = []
     let stopped = false
 
+    const stale = () => stopped || !container.isConnected || !status.isConnected ||
+      key !== pageKey() || (site.id === 'google' && location.href !== firstUrl)
     const syncUrl = () => {
+      // Google 通过地址栏维护 AI 追问状态，滚动翻页时保留原生 URL。
+      if (site.id === 'google' || location.href !== ownedUrl || stale()) return
       const passed = dividers.filter((d) => d.getBoundingClientRect().top < window.innerHeight / 2)
       const url = passed.length ? passed[passed.length - 1].dataset.url : firstUrl
-      if (url !== location.href) history.replaceState(history.state, '', url)
+      if (url !== location.href) {
+        history.replaceState(history.state, '', url)
+        ownedUrl = url
+      }
     }
 
     const finish = (text, action) => {
@@ -575,7 +632,7 @@
     }
 
     const load = async () => {
-      if (state.loading || state.done) return
+      if (stale() || state.loading || state.done) return
       if (!state.nextUrl || loadedUrls.has(state.nextUrl)) return finish('已到最后一页')
       if (state.pageNum >= MAX_PAGES) return finish(`已自动加载 ${MAX_PAGES} 页，请手动翻页`)
 
@@ -584,11 +641,11 @@
       setStatus(status, 'loading', `正在加载第 ${state.pageNum + 1} 页…`)
 
       try {
-        const response = await fetch(url, { credentials: 'include' })
+        const response = await fetch(url, { credentials: 'same-origin', mode: 'same-origin', signal: controller.signal })
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        const doc = new DOMParser().parseFromString(await response.text(), 'text/html')
-        if (stopped) return
-
+        const html = await response.text()
+        if (stale()) { state.loading = false; setStatus(status, 'idle', ''); return }
+        const doc = new DOMParser().parseFromString(html, 'text/html')
         if (site.blocked?.(doc, response.url) || !doc.querySelector(site.container)) {
           return finish('需要人机验证或页面结构已变化', {
             label: '手动打开下一页',
@@ -609,8 +666,8 @@
         const fragment = document.createDocumentFragment()
         fragment.append(divider, ...nodes)
         container.insertBefore(fragment, anchor ? status : null)
-        dividers = [...dividers, divider]
-        inserted = [...inserted, divider, ...nodes]
+        dividers.push(divider)
+        inserted.push(divider, ...nodes)
         state.emptyStreak = nodes.length ? 0 : state.emptyStreak + 1
         if (state.emptyStreak >= MAX_EMPTY_STREAK) {
           state.loading = false
@@ -625,12 +682,13 @@
         }
         setStatus(status, 'idle', '')
       } catch (error) {
+        state.loading = false
+        if (stale()) return
         console.error('[search-enhancer]', error)
         setStatus(status, 'error', `加载失败：${error.message}`, {
           label: '重试',
           onClick: () => load(),
         })
-        state.loading = false
         return
       }
 
@@ -647,22 +705,32 @@
     // 换词后移除本实例插入的旧结果，避免残留分隔条干扰地址栏同步
     const stop = () => {
       stopped = true
+      controller.abort()
       unbind()
       status.remove()
       inserted.forEach((node) => node.remove())
     }
 
-    return { alive: () => container.isConnected, stop }
+    return { alive: () => container.isConnected && status.isConnected, stop }
   }
 
-  const start = () => (site.mode === 'click' ? startClickMode() : startFetchMode())
+  const start = () => {
+    if (pageKey() === 'paused') return { alive: () => true, stop: () => {} }
+    return site.mode === 'click' ? startClickMode() : startFetchMode()
+  }
 
   // 站内无刷新换词或结果容器被替换时重启；站点延迟注入的广告在轮询中清理
+  const pageKey = () => {
+    if (!site.test() || googleAI()) return 'paused'
+    const params = new URL(location.href).searchParams
+    return JSON.stringify([params.get(site.query), params.get('udm'), params.get('tbm')])
+  }
   let instance = start()
-  let query = currentQuery()
+  let query = pageKey()
   setInterval(() => {
-    removeAds(document)
-    const latest = currentQuery()
+    if (document.hidden) return
+    const latest = pageKey()
+    if (latest !== 'paused' && latest === query) removeAds(document)
     if (latest === query && instance.alive()) return
     query = latest
     instance.stop()
